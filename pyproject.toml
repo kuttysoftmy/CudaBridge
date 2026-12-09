@@ -4,19 +4,20 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cuda-bridge"
-version = "0.1.0"
-description = "Zero-modification CUDA-to-DirectML compatibility shim for running PyTorch & AI repos on Windows Intel/AMD GPUs."
+version = "0.2.0"
+description = "Zero-modification CUDA compatibility shim for Windows (DirectML) and macOS Apple Silicon (Metal/MPS + native CUDA/cuBLAS shim)."
 readme = "README.md"
 license = {text = "MIT"}
-requires-python = ">=3.10,<3.13"
+requires-python = ">=3.10,<3.14"
 authors = [
     {name = "kuttysoftmy"}
 ]
-keywords = ["pytorch", "directml", "cuda", "intel", "gpu", "windows", "ai", "shim"]
+keywords = ["pytorch", "directml", "metal", "mps", "apple-silicon", "cuda", "windows", "macos", "ai", "shim"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
     "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",

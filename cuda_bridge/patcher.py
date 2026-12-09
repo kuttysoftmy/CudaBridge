@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import os
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple
 
@@ -39,9 +40,12 @@ _FACTORY_NAMES = (
     "randn",
     "rand",
     "randint",
+    "randperm",
     "arange",
     "linspace",
+    "logspace",
     "eye",
+    "normal",
     "tensor",
     "as_tensor",
 )
@@ -80,7 +84,11 @@ class _DeviceContext:
         _STATE["current_device"] = self._prev
 
 
-class _CudaStream(torch._streambase._StreamBase):
+_StreamBase = getattr(getattr(torch, "_streambase", None), "_StreamBase", object)
+_EventBase = getattr(getattr(torch, "_streambase", None), "_EventBase", object)
+
+
+class _CudaStream(_StreamBase):  # type: ignore[misc,valid-type]
     """Lightweight compatibility stub for torch.cuda.Stream."""
 
     def __new__(cls, device: Any = None, priority: int = 0) -> "_CudaStream":
@@ -117,7 +125,7 @@ class _CudaStream(torch._streambase._StreamBase):
         pass
 
 
-class _CudaEvent(torch._streambase._EventBase):
+class _CudaEvent(_EventBase):  # type: ignore[misc,valid-type]
     """Lightweight compatibility stub for torch.cuda.Event."""
 
     def __new__(cls, enable_timing: bool = False, blocking: bool = False, interprocess: bool = False) -> "_CudaEvent":
@@ -197,13 +205,14 @@ class _CudaTensorFactory:
 
     def __call__(self, *args: Any, **kwargs: Any) -> torch.Tensor:
         cfg: BridgeConfig = _STATE["config"]
+        dtype = torch.float32 if (cfg.downcast_bf16 and self.dtype == torch.bfloat16) else self.dtype
         if len(args) == 1 and isinstance(args[0], torch.Tensor):
-            return _ORIG_TENSOR_TO(args[0], device=cfg.device, dtype=self.dtype)
+            return _ORIG_TENSOR_TO(args[0], device=cfg.device, dtype=dtype)
         if args and all(isinstance(a, int) for a in args):
-            return torch.empty(*args, dtype=self.dtype, device=cfg.device)
+            return torch.empty(*args, dtype=dtype, device=cfg.device)
         if not args:
-            return torch.empty(0, dtype=self.dtype, device=cfg.device)
-        return torch.tensor(args[0], dtype=self.dtype, device=cfg.device, **kwargs)
+            return torch.empty(0, dtype=dtype, device=cfg.device)
+        return torch.tensor(args[0], dtype=dtype, device=cfg.device, **kwargs)
 
 
 def _ORIG_TENSOR_TO(tensor: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
@@ -307,6 +316,8 @@ def apply_patches(cfg: BridgeConfig) -> None:
     _STATE["originals"] = orig
 
     # Save and patch Tensor / Module device movement methods
+    if cfg.backend == "mps":
+        os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
     orig["Tensor.to"] = torch.Tensor.to
     orig["Tensor.cuda"] = torch.Tensor.cuda
     orig["Tensor.type"] = torch.Tensor.type
@@ -359,31 +370,37 @@ def apply_patches(cfg: BridgeConfig) -> None:
     torch.load = _torch_load
 
     orig["torch.Generator"] = torch.Generator
+    orig_gen_cls = orig["torch.Generator"]
 
-    def _generator(device: Any = "cpu") -> torch.Generator:
-        if _is_cuda_device(device):
-            return orig["torch.Generator"]("cpu")
-        return orig["torch.Generator"](device)
+    class _PatchedGenerator(orig_gen_cls):  # type: ignore[misc,valid-type]
+        def __new__(cls, device: Any = "cpu") -> torch.Generator:
+            if _is_cuda_device(device):
+                active_cfg: BridgeConfig = _STATE["config"]
+                target = "mps" if active_cfg.backend == "mps" else "cpu"
+                return orig_gen_cls(target)
+            return orig_gen_cls(device)
 
-    torch.Generator = _generator  # type: ignore[assignment]
+    torch.Generator = _PatchedGenerator  # type: ignore[assignment,misc]
 
     # Patch AMP autocast and GradScaler
     orig["torch.amp.autocast"] = torch.amp.autocast
     if hasattr(torch.amp, "GradScaler"):
         orig["torch.amp.GradScaler"] = torch.amp.GradScaler
+        orig_gs_cls = orig["torch.amp.GradScaler"]
 
-        class _UnifiedGradScaler(_GradScalerShim):
-            pass
+        class _UnifiedGradScaler(orig_gs_cls):  # type: ignore[misc,valid-type]
+            def __new__(cls, device: str = "cuda", *args: Any, **kwargs: Any) -> Any:
+                if _is_cuda_device(device):
+                    return _GradScalerShim(*args, **kwargs)
+                return orig_gs_cls(device, *args, **kwargs)
 
-        def _amp_grad_scaler(device: str = "cuda", *args: Any, **kwargs: Any) -> Any:
-            if _is_cuda_device(device):
-                return _UnifiedGradScaler(*args, **kwargs)
-            return orig["torch.amp.GradScaler"](device, *args, **kwargs)
-
-        torch.amp.GradScaler = _amp_grad_scaler  # type: ignore[assignment]
+        torch.amp.GradScaler = _UnifiedGradScaler  # type: ignore[assignment,misc]
 
     def _amp_autocast(device_type: str = "cuda", *args: Any, **kwargs: Any) -> Any:
         if _is_cuda_device(device_type):
+            active_cfg: BridgeConfig = _STATE["config"]
+            if active_cfg.backend == "mps":
+                return orig["torch.amp.autocast"]("mps", *args, **kwargs)
             return _AutocastShim()
         return orig["torch.amp.autocast"](device_type, *args, **kwargs)
 
@@ -391,7 +408,9 @@ def apply_patches(cfg: BridgeConfig) -> None:
     if hasattr(torch.cuda, "amp"):
         orig["torch.cuda.amp.autocast"] = torch.cuda.amp.autocast
         orig["torch.cuda.amp.GradScaler"] = torch.cuda.amp.GradScaler
-        torch.cuda.amp.autocast = lambda *a, **kw: _AutocastShim()  # type: ignore[assignment]
+        torch.cuda.amp.autocast = lambda *a, **kw: (
+            orig["torch.amp.autocast"]("mps", *a, **kw) if _STATE["config"].backend == "mps" else _AutocastShim()
+        )  # type: ignore[assignment]
         torch.cuda.amp.GradScaler = _GradScalerShim  # type: ignore[misc]
 
     # Patch Adam/AdamW foreach=False on DirectML
@@ -399,6 +418,30 @@ def apply_patches(cfg: BridgeConfig) -> None:
     orig["AdamW.__init__"] = torch.optim.AdamW.__init__
     torch.optim.Adam.__init__ = _wrap_adam_init(orig["Adam.__init__"])  # type: ignore[method-assign]
     torch.optim.AdamW.__init__ = _wrap_adam_init(orig["AdamW.__init__"])  # type: ignore[method-assign]
+
+    def _sync_backend(_dev: Any = None) -> None:
+        if _STATE["config"] and _STATE["config"].backend == "mps" and hasattr(torch, "mps"):
+            torch.mps.synchronize()
+
+    def _empty_cache_backend() -> None:
+        if _STATE["config"] and _STATE["config"].backend == "mps" and hasattr(torch, "mps"):
+            torch.mps.empty_cache()
+
+    def _mem_allocated_backend(_dev: Any = 0) -> int:
+        if _STATE["config"] and _STATE["config"].backend == "mps" and hasattr(torch, "mps"):
+            return int(torch.mps.current_allocated_memory())
+        return 0
+
+    def _mem_reserved_backend(_dev: Any = 0) -> int:
+        if _STATE["config"] and _STATE["config"].backend == "mps" and hasattr(torch, "mps"):
+            return int(torch.mps.driver_allocated_memory())
+        return 0
+
+    def _manual_seed_backend(seed: int) -> None:
+        # Never call torch.manual_seed() here; PyTorch's manual_seed() calls torch.cuda.manual_seed_all().
+        torch.default_generator.manual_seed(seed)
+        if _STATE["config"] and _STATE["config"].backend == "mps" and hasattr(torch, "mps"):
+            torch.mps.manual_seed(seed)
 
     # Patch torch.cuda namespace
     cuda_patches: Dict[str, Any] = {
@@ -408,26 +451,26 @@ def apply_patches(cfg: BridgeConfig) -> None:
         "set_device": lambda dev: _STATE.__setitem__("current_device", _parse_device_index(dev)),
         "device": _DeviceContext,
         "get_device_name": lambda dev=0: _STATE["config"].reported_gpu_name,
-        "get_device_capability": lambda dev=0: (7, 5),
+        "get_device_capability": lambda dev=0: (8, 0) if _STATE["config"].backend == "mps" else (7, 5),
         "get_device_properties": lambda dev=0: _DeviceProperties(
             name=_STATE["config"].reported_gpu_name,
-            major=7,
-            minor=5,
+            major=8 if _STATE["config"].backend == "mps" else 7,
+            minor=0 if _STATE["config"].backend == "mps" else 5,
             total_memory=_STATE["config"].total_memory_bytes,
-            multi_processor_count=24,
+            multi_processor_count=os.cpu_count() or 24,
         ),
         "mem_get_info": lambda dev=0: get_memory_info(_parse_device_index(dev)),
-        "memory_allocated": lambda dev=0: 0,
-        "max_memory_allocated": lambda dev=0: 0,
-        "memory_reserved": lambda dev=0: 0,
-        "max_memory_reserved": lambda dev=0: 0,
+        "memory_allocated": _mem_allocated_backend,
+        "max_memory_allocated": _mem_allocated_backend,
+        "memory_reserved": _mem_reserved_backend,
+        "max_memory_reserved": _mem_reserved_backend,
         "reset_peak_memory_stats": lambda dev=0: None,
-        "empty_cache": lambda: None,
+        "empty_cache": _empty_cache_backend,
         "ipc_collect": lambda: None,
-        "synchronize": lambda dev=None: None,
-        "manual_seed": lambda seed: torch.manual_seed(seed),
-        "manual_seed_all": lambda seed: torch.manual_seed(seed),
-        "is_bf16_supported": lambda including_emulation=True: False,
+        "synchronize": _sync_backend,
+        "manual_seed": _manual_seed_backend,
+        "manual_seed_all": _manual_seed_backend,
+        "is_bf16_supported": lambda including_emulation=True: _STATE["config"].backend == "mps",
         "Stream": _CudaStream,
         "Event": _CudaEvent,
         "stream": lambda s: s if s is not None else _CudaStream(),

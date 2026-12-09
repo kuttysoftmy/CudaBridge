@@ -1,4 +1,4 @@
-"""CudaBridge: Zero-modification CUDA-to-DirectML compatibility shim for Windows GPUs."""
+"""CudaBridge: Zero-modification CUDA-to-DirectML/MPS compatibility shim for Windows & macOS."""
 
 from __future__ import annotations
 
@@ -6,10 +6,10 @@ from typing import Any, Dict, Optional
 
 import torch
 
-from cuda_bridge.backend import BridgeConfig, detect_config, directml_available
+from cuda_bridge.backend import BridgeConfig, detect_config, directml_available, mps_available
 from cuda_bridge.patcher import apply_patches, get_state, remove_patches, resolve_device
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __all__ = [
     "__version__",
     "enable",
@@ -19,6 +19,7 @@ __all__ = [
     "resolve_device",
     "status",
     "directml_available",
+    "mps_available",
 ]
 
 
@@ -70,5 +71,6 @@ def status() -> Dict[str, Any]:
         "reported_gpu_name": cfg.reported_gpu_name,
         "total_memory_gb": round(cfg.total_memory_bytes / (1024**3), 2),
         "directml_available": directml_available(),
+        "mps_available": mps_available(),
         "torch_version": torch.__version__,
     }

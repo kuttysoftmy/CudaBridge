@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""CudaBridge macOS nvcc compatibility compiler wrapper for clang++ + Metal/Accelerate."""
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+NATIVE_ROOT = Path(__file__).resolve().parent.parent
+INCLUDE_DIR = NATIVE_ROOT / "include"
+BUILD_DIR = NATIVE_ROOT / "build"
+
+
+def main():
+    args = sys.argv[1:]
+
+    if any(a in ("--version", "-V") for a in args):
+        print("nvcc: NVIDIA (R) Cuda compiler driver")
+        print("Copyright (c) 2005-2024 NVIDIA Corporation (CudaBridge Apple Silicon Wrapper)")
+        print("Built on macOS arm64 Metal/Accelerate backend")
+        print("Cuda compilation tools, release 12.4, V12.4.0")
+        print("Build cuda_12.4.r12.4/compiler.33961263_0")
+        return 0
+
+    if not args or args in (["--help"], ["-h"]):
+        print("CudaBridge nvcc wrapper -> clang++ + libcudametal (Metal/MPS/Accelerate)")
+        return 0
+
+    clang_args = ["clang++", f"-I{INCLUDE_DIR}"]
+    has_std = False
+    is_linking = True
+    in_cxx_mode = False
+
+    skip_next_val_flags = {
+        "-arch", "--gpu-architecture",
+        "-code", "--gpu-code",
+        "-gencode", "--generate-code",
+        "-cudart", "--cudart",
+        "-ccbin", "--compiler-bindir",
+        "-maxrregcount", "--maxrregcount",
+        "-ptxas-options", "-Xptxas",
+    }
+    pass_next_val_flags = {"-o", "-I", "-L", "-l", "-isystem", "-D", "-U"}
+    ignore_prefixes = (
+        "-arch=", "--gpu-architecture=",
+        "-code=", "--gpu-code=",
+        "-gencode=", "--generate-code=",
+        "-cudart=", "--cudart=",
+        "-ccbin=", "--compiler-bindir=",
+        "--expt-", "-rdc=", "--relocatable-device-code",
+        "--use_fast_math", "-use_fast_math",
+        "--extended-lambda", "-extended-lambda",
+        "-lineinfo", "--generate-line-info",
+        "-Wno-deprecated-gpu-targets",
+        "-forward-unknown-to-host-compiler",
+    )
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+
+        if a in ("-c", "-E", "-S"):
+            is_linking = False
+            clang_args.append(a)
+            i += 1
+            continue
+
+        if a in ("-Xcompiler", "--compiler-options"):
+            if i + 1 < len(args):
+                for sub in args[i + 1].split(","):
+                    if sub:
+                        clang_args.append(sub)
+                i += 2
+                continue
+
+        if a in skip_next_val_flags:
+            i += 2
+            continue
+
+        if a in pass_next_val_flags:
+            clang_args.append(a)
+            if i + 1 < len(args):
+                clang_args.append(args[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+
+        if a.startswith(ignore_prefixes):
+            i += 1
+            continue
+
+        if a.startswith("-std="):
+            has_std = True
+            clang_args.append(a)
+            i += 1
+            continue
+
+        if a.endswith(".cu"):
+            if not in_cxx_mode:
+                clang_args.extend(["-x", "c++"])
+                in_cxx_mode = True
+            clang_args.append(a)
+            i += 1
+            continue
+
+        if a == "-x" and i + 1 < len(args) and args[i + 1] == "cu":
+            if not in_cxx_mode:
+                clang_args.extend(["-x", "c++"])
+                in_cxx_mode = True
+            i += 2
+            continue
+
+        if not a.startswith("-") and in_cxx_mode:
+            clang_args.extend(["-x", "none"])
+            in_cxx_mode = False
+
+        clang_args.append(a)
+        i += 1
+
+    if not has_std:
+        clang_args.append("-std=c++17")
+
+    if is_linking:
+        clang_args.extend([
+            f"-L{BUILD_DIR}",
+            f"-Wl,-rpath,{BUILD_DIR}",
+            "-lcudametal",
+        ])
+
+    return subprocess.run(clang_args).returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

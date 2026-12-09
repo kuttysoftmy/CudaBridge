@@ -7,3 +7,6 @@ build/
 .venv/
 .pytest_cache/
 .DS_Store
+native/build/
+*.o
+*.dylib

@@ -1,0 +1,3 @@
+#!/bin/sh
+PY="${CUDA_BRIDGE_PYTHON:-python3}"
+exec "$PY" -m cuda_bridge.nvidia_smi "$@"

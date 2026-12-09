@@ -14,7 +14,7 @@ from typing import List, Optional
 import torch
 
 import cuda_bridge
-from cuda_bridge.backend import directml_available
+from cuda_bridge.backend import directml_available, mps_available
 
 
 def _hook_dir() -> Path:
@@ -35,10 +35,12 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     for k, v in info.items():
         print(f"  {k}: {v}")
 
-    if not directml_available():
-        print("\n[WARN] torch-directml GPU not detected; CudaBridge will fall back to CPU.")
-    else:
+    if directml_available():
         print("\n[OK] DirectML GPU detected. Testing CUDA-bridged model creation & training...")
+    elif mps_available():
+        print("\n[OK] Apple Metal (MPS) GPU detected. Testing CUDA-bridged model creation & training...")
+    else:
+        print("\n[WARN] No DirectML/MPS GPU detected; CudaBridge will fall back to CPU.")
 
     cfg = cuda_bridge.enable()
     assert torch.cuda.is_available(), "torch.cuda.is_available() failed"
@@ -124,6 +126,10 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         import torch_directml
 
         devices.append((f"DirectML ({torch_directml.device_name(0).strip()})", torch_directml.device(0)))
+    elif mps_available():
+        from cuda_bridge.backend import _darwin_gpu_name
+
+        devices.append((f"Apple Metal MPS ({_darwin_gpu_name()})", torch.device("mps")))
 
     for kind in ("mlp", "cnn"):
         print(f"\nWorkload: {kind.upper()} ({steps} steps)")
@@ -153,6 +159,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{hook}{os.pathsep}{existing_pp}" if existing_pp else hook
     env["PATH"] = f"{hook}{os.pathsep}{py_dir}{os.pathsep}{env.get('PATH', '')}"
+    if sys.platform == "darwin":
+        env.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+        native_dir = Path(__file__).resolve().parent.parent / "native"
+        native_build = native_dir / "build"
+        if native_build.is_dir():
+            env["CUDA_HOME"] = str(native_dir)
+            env["CUDA_PATH"] = str(native_dir)
+            existing_dyld = env.get("DYLD_LIBRARY_PATH", "")
+            env["DYLD_LIBRARY_PATH"] = f"{native_build}:{existing_dyld}" if existing_dyld else str(native_build)
 
     # If user typed `python ...`, ensure we invoke the Python interpreter that has cuda_bridge installed
     if cmd[0].lower() in ("python", "python3", "py"):
@@ -188,28 +203,45 @@ def _cmd_uninstall_hook(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_build_native(_args: argparse.Namespace) -> int:
+    if sys.platform != "darwin":
+        print("build-native is currently for macOS Apple Silicon (Metal/MPS/Accelerate).")
+        return 1
+    native_dir = Path(__file__).resolve().parent.parent / "native"
+    if not (native_dir / "Makefile").exists():
+        print(f"Native shim Makefile not found at {native_dir}", file=sys.stderr)
+        return 1
+    proc = subprocess.run(["make", "-C", str(native_dir)])
+    if proc.returncode == 0:
+        print(f"[OK] Built native Metal CUDA shim at {native_dir / 'build' / 'libcudametal.dylib'}")
+    return proc.returncode
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="cuda-bridge",
-        description="Zero-modification CUDA-to-DirectML compatibility shim for Windows GPUs.",
+        description="Zero-modification CUDA compatibility shim for Windows DirectML & macOS Apple Silicon.",
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
-    p_status = sub.add_parser("status", help="Show detected GPU/DirectML backend info.")
+    p_status = sub.add_parser("status", help="Show detected GPU/DirectML/MPS backend info.")
     p_status.set_defaults(func=_cmd_status)
 
     p_doc = sub.add_parser("doctor", help="Verify CUDA shim and run a small GPU training check.")
     p_doc.set_defaults(func=_cmd_doctor)
 
-    p_bench = sub.add_parser("bench", help="Benchmark DirectML GPU vs CPU training.")
+    p_bench = sub.add_parser("bench", help="Benchmark GPU (DirectML/MPS) vs CPU training.")
     p_bench.add_argument("--steps", type=int, default=25, help="Training steps per benchmark.")
     p_bench.set_defaults(func=_cmd_bench)
 
     p_run = sub.add_parser("run", help="Run any Python/AI command with CudaBridge enabled.")
-    p_run.add_argument("--backend", choices=("auto", "dml", "cpu"), default="auto")
+    p_run.add_argument("--backend", choices=("auto", "dml", "mps", "cpu"), default="auto")
     p_run.add_argument("--spoof-nvidia", action="store_true", help="Report a virtual NVIDIA GPU name.")
     p_run.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute.")
     p_run.set_defaults(func=_cmd_run)
+
+    p_native = sub.add_parser("build-native", help="Build macOS Metal/Accelerate C/C++ CUDA shim.")
+    p_native.set_defaults(func=_cmd_build_native)
 
     p_inst = sub.add_parser("install-hook", help="Install optional .pth hook in site-packages.")
     p_inst.set_defaults(func=_cmd_install_hook)
